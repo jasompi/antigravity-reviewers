@@ -5,6 +5,7 @@
 #
 # Usage:
 #   agy-review <type> [scope] [--ref FILE[=LABEL] ...] [--focus TEXT] [--model M] [--effort E]
+#              [--budget N] [--previous REVIEW.md]
 #
 #   type   code | security | architecture | design | test           (code reviews)
 #          document | resume | plan | idea | report | presentation  (document reviews)
@@ -22,12 +23,22 @@
 #                               repeatable, converted like --doc
 #   --model M                   an agy model id, or an alias: opus, sonnet, claude,
 #                               gemini, gemini-pro, flash, gpt-oss
+#   --budget N                  tool calls agy may make (default: 10 for code scopes,
+#                               8 for --context-file and --repo, 4 for documents)
+#   --previous REVIEW.md        an earlier round's saved review (its REVIEW_SAVED path):
+#                               agy first checks whether those findings are fixed
 #
 # Environment:
 #   AGY_REVIEW_MODEL    model or alias (default: agy's default)
 #   AGY_REVIEW_EFFORT   low|medium|high|xhigh|max (default: high)
+#   AGY_REVIEW_BUDGET   default for --budget
 #   AGY_REVIEW_TIMEOUT  agy --print-timeout (default: 12m)
 #   AGY_REVIEW_OUT_DIR  where reviews are saved (default: $TMPDIR/agy-reviews)
+#   AGY_REVIEW_INLINE_LIMIT  bytes of review material inlined in the prompt (default: 100 KiB)
+#   AGY_REVIEW_PROMPT_LIMIT  cap on the whole prompt, one -p argument (default: 120000;
+#                            Linux allows 128 KiB per argument)
+#   AGY_SETTINGS_FILE   agy's settings, whose permissions are merged with the
+#                       plugin's read-only allow-list (default: ~/.gemini/antigravity-cli/settings.json)
 #
 # Exit codes: 0 ok, 2 usage, 3 nothing to review, 4 cannot convert a document,
 #             124 timeout, 127 agy not installed, other = agy's exit code.
@@ -39,10 +50,24 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")
 PLUGIN_ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 PROMPTS="$PLUGIN_ROOT/prompts"
 INLINE_LIMIT="${AGY_REVIEW_INLINE_LIMIT:-$((100 * 1024))}"
+PROMPT_LIMIT="${AGY_REVIEW_PROMPT_LIMIT:-120000}"
+POINTER_RESERVE=3000   # one pointer line (< 300 bytes) for each of at most 10 blocks
+SETTINGS_FILE="${AGY_SETTINGS_FILE:-$HOME/.gemini/antigravity-cli/settings.json}"
+
+# Read-only commands agy may run during a review. Passed to agy for each run (merged with
+# the user's own settings), so no review is lost to a denied command.
+READONLY_ALLOW=(
+  "command(git diff)" "command(git log)" "command(git show)" "command(git status)"
+  "command(git ls-files)" "command(git grep)" "command(git blame)"
+  "command(git --no-pager diff)" "command(git --no-pager log)" "command(git --no-pager show)"
+  "command(grep)" "command(rg)" "command(find)" "command(ls)" "command(cat)"
+  "command(head)" "command(tail)" "command(nl)" "command(wc)" "command(sed)"
+  "command(awk)" "command(pwd)" "command(which)" "command(echo)"
+)
 
 die() { echo "agy-review: $*" >&2; exit 2; }
 
-usage() { sed -n '2,34p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,46p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2; }
 
 abspath() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
 
@@ -58,7 +83,8 @@ case "$TYPE" in
   *) die "unknown review type '$TYPE' (expected code|security|architecture|design|test|document|resume|plan|idea|report|presentation)" ;;
 esac
 
-SCOPE=""; RANGE=""; BASE=""; CONTEXT_FILE=""; DOC=""; FOCUS=""
+SCOPE=""; RANGE=""; BASE=""; CONTEXT_FILE=""; DOC=""; FOCUS=""; PREVIOUS=""
+BUDGET="${AGY_REVIEW_BUDGET:-}"
 FILES=(); REFS=(); REF_LABELS=()
 MODEL="${AGY_REVIEW_MODEL:-}"
 EFFORT="${AGY_REVIEW_EFFORT:-high}"
@@ -102,6 +128,10 @@ while [[ $# -gt 0 ]]; do
                     DOC="$(abspath "$DOC")" ;;
     --ref)          need_value "$@"; add_ref "$2"; shift 2 ;;
     --focus)        need_value "$@"; FOCUS="$2"; shift 2 ;;
+    --budget)       need_value "$@"; BUDGET="$2"; shift 2 ;;
+    --previous)     need_value "$@"; PREVIOUS="$2"; shift 2
+                    [[ -f "$PREVIOUS" ]] || die "previous review not found: $PREVIOUS"
+                    PREVIOUS="$(abspath "$PREVIOUS")" ;;
     --model)        need_value "$@"; MODEL="$2"; shift 2 ;;
     --effort)       need_value "$@"; EFFORT="$2"; shift 2 ;;
     -h|--help)      usage ;;
@@ -119,6 +149,16 @@ else
     [[ "$TYPE" == architecture ]] && SCOPE=repo || SCOPE=uncommitted
   fi
 fi
+
+# Tool-call budget: every agy turn re-sends the whole conversation, so fewer turns is cheaper.
+if [[ -z "$BUDGET" ]]; then
+  case "$SCOPE" in
+    doc)          BUDGET=4 ;;
+    context|repo) BUDGET=8 ;;
+    *)            BUDGET=10 ;;
+  esac
+fi
+[[ "$BUDGET" =~ ^[0-9]+$ ]] || die "--budget must be a number (got '$BUDGET')"
 
 # --- preflight -------------------------------------------------------------
 
@@ -303,6 +343,8 @@ to_text() {
 # --- gather context --------------------------------------------------------
 
 CTX="$WORK/context.txt"
+UNTRACKED="$WORK/untracked.txt"
+: > "$UNTRACKED"
 DESC=""
 
 default_base() {
@@ -322,10 +364,7 @@ case "$SCOPE" in
     else
       git diff --cached --no-color --no-ext-diff > "$CTX"
     fi
-    untracked="$(git ls-files --others --exclude-standard)"
-    if [[ -n "$untracked" ]]; then
-      { echo; echo "## New untracked files (read them from the repository):"; echo "$untracked"; } >> "$CTX"
-    fi ;;
+    git ls-files --others --exclude-standard > "$UNTRACKED" ;;
   staged)
     DESC="staged changes"
     git diff --cached --no-color --no-ext-diff > "$CTX" ;;
@@ -362,7 +401,7 @@ case "$SCOPE" in
     to_text "$DOC" "$CTX" || exit 4 ;;
 esac
 
-if [[ ! -s "$CTX" ]] || ! grep -q '[^[:space:]]' "$CTX"; then
+if { [[ ! -s "$CTX" ]] || ! grep -q '[^[:space:]]' "$CTX"; } && [[ ! -s "$UNTRACKED" ]]; then
   echo "agy-review: nothing to review for scope '$SCOPE' ($DESC)." >&2
   exit 3
 fi
@@ -388,22 +427,71 @@ done
 
 # --- build prompt ----------------------------------------------------------
 
-# emit_block TAG ATTRS FILE — inline FILE inside <TAG ATTRS>, or
-# point at it when it would exceed the remaining inline budget.
-INLINE_LEFT=$INLINE_LIMIT
-emit_block() {
+# The prompt is one -p argument (Linux allows 128 KiB per argument), so it is built against
+# one budget: the fixed instructions are always inlined; every other block is inlined while it
+# fits and otherwise becomes a one-line pointer to a file under $WORK (on agy's --add-dir).
+INLINE_LEFT=0
+emit_block() {  # emit_block TAG ATTRS FILE
   local tag="$1" attrs="$2" file="$3" size
-  size=$(wc -c < "$file")
+  size=$(($(wc -c < "$file") + ${#tag} * 2 + ${#attrs} + 8))
+  echo "<$tag${attrs:+ $attrs}>"
   if [[ $size -le $INLINE_LEFT ]]; then
     INLINE_LEFT=$((INLINE_LEFT - size))
-    echo "<$tag${attrs:+ $attrs}>"
     cat "$file"
-    echo "</$tag>"
   else
-    echo "<$tag${attrs:+ $attrs}>"
-    echo "Too large to inline. Read it from this file: $file"
-    echo "</$tag>"
+    local pointer
+    pointer="Too large to inline ($(wc -c < "$file" | tr -d ' ') bytes). Read it from: $file"
+    INLINE_LEFT=$((INLINE_LEFT - ${#pointer} - ${#tag} * 2 - ${#attrs} - 8))   # pointers count too
+    echo "$pointer"
   fi
+  echo "</$tag>"
+}
+
+DIFF_SCOPE=0
+case "$SCOPE" in uncommitted|staged|last-commit|range|branch) DIFF_SCOPE=1 ;; esac
+
+# split_patch splits $CTX at `diff --git` lines into $SECTIONS (the part before the first one,
+# such as a commit header, is its own section) and lists every file, with its +/- line
+# counts, in $CHANGED. pack_patch LEFT then packs whole sections into $INLINE_PATCH while they
+# fit; a section that doesn't goes to $REST_DIFF and $SKIPPED, and later sections still get
+# their chance.
+INLINE_PATCH="$WORK/inline.patch"; REST_DIFF="$WORK/rest.diff"
+CHANGED="$WORK/changed-files.txt"; SKIPPED="$WORK/skipped-files.txt"; SECTIONS="$WORK/sections"
+section_label() {  # the file a section changes; the raw header when it can't be parsed
+  local first; first="$(sed -n '1p' "$1")"
+  case "$first" in
+    "diff --git a/"*" b/"*) printf '%s' "${first##* b/}" ;;
+    "diff --git "*)         printf '%s' "${first#diff --git }" ;;
+    *)                      printf '(header)' ;;
+  esac
+}
+section_counts() { awk '/^\+\+\+ |^--- /{next} /^\+/{a++} /^-/{d++} END{printf "+%d -%d", a, d}' "$1"; }
+split_patch() {
+  local sec label
+  : > "$CHANGED"; mkdir -p "$SECTIONS"
+  awk -v dir="$SECTIONS" '
+    /^diff --git / { n++ }
+    { f = sprintf("%s/%06d", dir, n); if (f != prev) { if (prev != "") close(prev); prev = f } print > f }
+  ' "$CTX"
+  for sec in "$SECTIONS"/*; do
+    [[ -f "$sec" ]] || continue
+    label="$(section_label "$sec")"
+    [[ "$label" == "(header)" ]] || echo "- $label ($(section_counts "$sec"))" >> "$CHANGED"
+  done
+}
+pack_patch() {
+  local sec size left="$1"
+  : > "$INLINE_PATCH"; : > "$REST_DIFF"; : > "$SKIPPED"
+  for sec in "$SECTIONS"/*; do
+    [[ -f "$sec" ]] || continue
+    size=$(wc -c < "$sec")
+    if [[ $size -le $left ]]; then
+      cat "$sec" >> "$INLINE_PATCH"; left=$((left - size))
+    else
+      cat "$sec" >> "$REST_DIFF"
+      echo "- $(section_label "$sec") ($(section_counts "$sec"), $size bytes)" >> "$SKIPPED"
+    fi
+  done
 }
 
 PROMPT_FILE="$WORK/prompt.md"
@@ -411,6 +499,7 @@ PROMPT_FILE="$WORK/prompt.md"
   if [[ $DOC_TYPE -eq 1 ]]; then cat "$PROMPTS/_doc_common.md"; else cat "$PROMPTS/_common.md"; fi
   echo
   cat "$PROMPTS/$TYPE.md"
+  if [[ -n "$PREVIOUS" ]]; then echo; cat "$PROMPTS/_previous.md"; fi
   echo
   echo "## What to review"
   echo
@@ -421,17 +510,48 @@ PROMPT_FILE="$WORK/prompt.md"
   else
     echo "Repository root (your workspace): $ROOT"
   fi
+} | sed "s/{{BUDGET}}/$BUDGET/g" > "$PROMPT_FILE"
+
+# What's left for the blocks once the instructions and the pointer reserve are counted.
+INLINE_LEFT=$((PROMPT_LIMIT - $(wc -c < "$PROMPT_FILE") - POINTER_RESERVE))
+[[ $INLINE_LEFT -le $INLINE_LIMIT ]] || INLINE_LEFT=$INLINE_LIMIT
+[[ $INLINE_LEFT -ge 0 ]] || INLINE_LEFT=0
+
+{
   if [[ -n "$FOCUS" ]]; then
+    printf '%s\n' "$FOCUS" > "$WORK/focus.txt"
+    echo; echo "## Requester's focus"; echo
+    emit_block focus "" "$WORK/focus.txt"
+  fi
+  if [[ -n "$PREVIOUS" ]]; then
+    cp "$PREVIOUS" "$WORK/previous-review.md"   # in agy's workspace, should it not fit
     echo
-    echo "## Requester's focus"
-    echo
-    echo "$FOCUS"
+    emit_block previous_review "path=\"$PREVIOUS\"" "$WORK/previous-review.md"
   fi
   echo
   if [[ $DOC_TYPE -eq 1 ]]; then
     emit_block document "path=\"$DOC\" converted=\"$CTX\"" "$CTX"
+  elif [[ $DIFF_SCOPE -eq 1 ]]; then
+    # The file list is charged first; the patch is packed into what is actually left.
+    split_patch
+    if [[ -s "$CHANGED" ]]; then
+      emit_block changed_files "" "$CHANGED"
+      echo
+    fi
+    pack_patch $((INLINE_LEFT - 64))   # 64: the review_context tags
+    [[ -s "$INLINE_PATCH" ]] && emit_block review_context "" "$INLINE_PATCH"
+    if [[ -s "$SKIPPED" ]]; then
+      echo
+      echo "These file diffs didn't fit in this prompt; read them from $REST_DIFF when you need them:"
+      emit_block skipped_files "" "$SKIPPED"
+    fi
   else
     emit_block review_context "" "$CTX"
+  fi
+  if [[ -s "$UNTRACKED" ]]; then
+    echo
+    echo "New untracked files (read them from the repository):"
+    emit_block untracked_files "" "$UNTRACKED"
   fi
   if [[ ${#REFS[@]} -gt 0 ]]; then
     echo
@@ -444,7 +564,14 @@ PROMPT_FILE="$WORK/prompt.md"
       echo
     done
   fi
-} > "$PROMPT_FILE"
+} >> "$PROMPT_FILE"
+
+# The budget keeps the prompt under the cap; this is the backstop (e.g. very many --ref files).
+PROMPT_BYTES=$(wc -c < "$PROMPT_FILE" | tr -d ' ')
+if [[ $PROMPT_BYTES -gt $PROMPT_LIMIT ]]; then
+  echo "agy-review: the prompt is $PROMPT_BYTES bytes, over AGY_REVIEW_PROMPT_LIMIT ($PROMPT_LIMIT); pass fewer --ref files or a shorter --focus." >&2
+  exit 2
+fi
 
 # --- run agy ---------------------------------------------------------------
 
@@ -453,14 +580,114 @@ NAME="$(tr -c 'A-Za-z0-9._-' '-' <<<"$NAME" | sed 's/-*$//')"
 OUT="$OUT_DIR/$NAME-$TYPE${MODEL:+-$MODEL}-$(date +%Y%m%d-%H%M%S).md"
 ERR="$WORK/agy.err"
 
+# JSON tooling: jq, else python3. Without either, run as before (no usage, no denial details).
+JSON_TOOL=""
+if command -v jq >/dev/null 2>&1; then JSON_TOOL=jq
+elif command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then JSON_TOOL=python3
+else
+  echo "agy-review: neither jq nor python3 found; running without usage reporting, the per-run allow-list or denial details." >&2
+fi
+
+# The user's agy permissions plus the plugin's read-only allow-list, for --settings
+# (which replaces the user's permissions for the run, so they are merged here).
+merged_settings() {
+  local src="$SETTINGS_FILE"
+  [[ -f "$src" ]] || src=/dev/null
+  if [[ "$JSON_TOOL" == jq ]]; then
+    printf '%s\n' "${READONLY_ALLOW[@]}" | jq -R . | jq -s . > "$WORK/allow.json"
+    { [[ -s "$src" ]] && jq -e 'type == "object"' "$src" >/dev/null 2>&1 && cat "$src" || echo '{}'; } \
+      | jq -c --slurpfile add "$WORK/allow.json" \
+          '{permissions: ((.permissions // {}) | .allow = (((.allow // []) + $add[0]) | unique))}'
+  else
+    python3 - "$src" "${READONLY_ALLOW[@]}" <<'PY2'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        user = json.load(f)
+    if not isinstance(user, dict):
+        user = {}
+except Exception:
+    user = {}
+perms = dict(user.get("permissions") or {})
+perms["allow"] = sorted(set(list(perms.get("allow") or []) + sys.argv[2:]))
+print(json.dumps({"permissions": perms}, separators=(",", ":")))
+PY2
+  fi
+}
+
+# parse_json RAW OUT — writes .response to OUT and prints status, denied and usage, separated
+# by 0x1f (not a tab: IFS collapses empty fields between whitespace separators).
+parse_json() {
+  if [[ "$JSON_TOOL" == jq ]]; then
+    jq -e 'type == "object"' "$1" >/dev/null 2>&1 || return 1
+    jq -j '.response // ""' "$1" > "$2"
+    jq -r '[ (.status // ""),
+             ((.denied_actions // []) | map(.display_name // .action // "?") | join(",")),
+             "input=\(.usage.input_tokens // 0) cached=\(.usage.cache_read_tokens // 0) output=\(.usage.output_tokens // 0) thinking=\(.usage.thinking_tokens // 0) turns=\(.num_turns // 0) time=\((.duration_seconds // 0) | floor)s" ]
+           | join("\u001f")' "$1"
+  else
+    python3 - "$1" "$2" <<'PY2'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+    assert isinstance(d, dict)
+except Exception:
+    sys.exit(1)
+with open(sys.argv[2], "w") as f:
+    f.write(d.get("response") or "")
+u = d.get("usage") or {}
+denied = ",".join(str(a.get("display_name") or a.get("action") or "?") for a in (d.get("denied_actions") or []))
+usage = "input=%s cached=%s output=%s thinking=%s turns=%s time=%ds" % (
+    u.get("input_tokens", 0), u.get("cache_read_tokens", 0), u.get("output_tokens", 0),
+    u.get("thinking_tokens", 0), d.get("num_turns", 0), int(d.get("duration_seconds") or 0))
+print("\x1f".join([str(d.get("status") or ""), denied, usage]))
+PY2
+  fi
+}
+
+# In a git worktree, agy's sandbox can't find the repository through the worktree's .git file:
+# point git at it explicitly and let agy read the main repository's .git.
+AGY_ENV=()
+if [[ $IN_GIT -eq 1 ]]; then
+  GD="$(git rev-parse --git-dir 2>/dev/null)" && GCD="$(git rev-parse --git-common-dir 2>/dev/null)" \
+    && GD="$(cd "$GD" && pwd)" && GCD="$(cd "$GCD" && pwd)"
+  if [[ -n "${GD:-}" && -n "${GCD:-}" && "$GD" != "$GCD" ]]; then
+    AGY_ENV=(env "GIT_DIR=$GD" "GIT_WORK_TREE=$ROOT")
+    ADD_DIRS+=("$GCD")
+  fi
+fi
+
 ARGS=(--mode plan --sandbox --effort "$EFFORT" --print-timeout "$TIMEOUT")
 for d in ${ADD_DIRS[@]+"${ADD_DIRS[@]}"}; do ARGS+=(--add-dir "$d"); done
 [[ -n "$MODEL" ]] && ARGS+=(--model "$MODEL")
+if [[ -n "$JSON_TOOL" ]]; then
+  SETTINGS_JSON="$(merged_settings)" && [[ -n "$SETTINGS_JSON" ]] && ARGS+=(--settings "$SETTINGS_JSON")
+  ARGS+=(--output-format json)
+fi
 
-echo "agy-review: running $TYPE review of $DESC (effort=$EFFORT, timeout=$TIMEOUT${MODEL:+, model=$MODEL}${REFS[0]:+, refs=${#REFS[@]}})..." >&2
+echo "agy-review: running $TYPE review of $DESC (effort=$EFFORT, budget=$BUDGET, timeout=$TIMEOUT${MODEL:+, model=$MODEL}${REFS[0]:+, refs=${#REFS[@]}})..." >&2
 
-agy "${ARGS[@]}" -p "$(cat "$PROMPT_FILE")" > "$OUT" 2> "$ERR"
+RAW="$WORK/agy.out"
+${AGY_ENV[@]+"${AGY_ENV[@]}"} agy "${ARGS[@]}" -p "$(cat "$PROMPT_FILE")" > "$RAW" 2> "$ERR"
 STATUS=$?
+USAGE_LINE=""; DENIED=""
+if [[ -n "$JSON_TOOL" ]]; then
+  if META="$(parse_json "$RAW" "$OUT")"; then
+    IFS=$'\x1f' read -r RUN_STATUS DENIED USAGE_LINE <<<"$META"
+    if [[ $STATUS -eq 0 && "$RUN_STATUS" != SUCCESS ]]; then
+      echo "agy-review: agy reported status '${RUN_STATUS:-unknown}'." >> "$ERR"; STATUS=1
+    fi
+    if [[ -n "$DENIED" ]]; then
+      echo "agy-review: agy was denied: $DENIED (auto-denied in headless mode)." >&2
+    fi
+  else
+    cp "$RAW" "$OUT"   # not JSON: keep whatever agy printed
+    [[ $STATUS -ne 0 ]] || echo "agy-review: agy's output wasn't the expected JSON; showing it as is (no usage line)." >&2
+  fi
+else
+  cp "$RAW" "$OUT"
+fi
 
 if [[ $STATUS -ne 0 ]] || ! grep -q '[^[:space:]]' "$OUT"; then
   cat "$OUT" "$ERR" >&2
@@ -469,15 +696,12 @@ if [[ $STATUS -ne 0 ]] || ! grep -q '[^[:space:]]' "$OUT"; then
     cat >&2 <<'EOF'
 
 agy-review: agy wanted a tool that headless mode can't ask you to approve, so it
-was denied. Pre-approve agy's read-only commands in ~/.gemini/antigravity-cli/settings.json
-under "permissions": { "allow": [ ... ] }, for example:
-  "command(git diff)", "command(git log)", "command(git show)", "command(git status)",
-  "command(git ls-files)", "command(git grep)", "command(git blame)",
-  "command(git --no-pager diff)", "command(git --no-pager log)", "command(git --no-pager show)",
-  "command(grep)", "command(rg)", "command(find)", "command(ls)", "command(cat)",
-  "command(head)", "command(tail)", "command(nl)", "command(wc)", "command(sed)",
-  "command(awk)", "command(pwd)", "command(which)", "command(echo)"
-Rules must be tool(target); bare names are dropped. See the plugin README.
+was denied. This script already allows agy's read-only commands for each run (git diff/log/
+show/status/ls-files/grep/blame, grep, rg, find, ls, cat, head, tail, nl, wc, sed, awk, pwd,
+which, echo), merged with your ~/.gemini/antigravity-cli/settings.json. A denial means agy
+reached for something else (often a pipe, a redirect or `git -C`). Retrying usually works;
+to allow another command, add "command(<command>)" to "permissions": { "allow": [ ... ] }
+in that settings file. Rules must be tool(target); bare names are dropped.
 EOF
   elif grep -qi 'bind: operation not permitted' <<<"$ALL"; then
     cat >&2 <<'EOF'
@@ -516,5 +740,6 @@ fi
 
 cat "$OUT"
 echo
+[[ -n "$USAGE_LINE" ]] && echo "USAGE: $USAGE_LINE"
 echo "REVIEWER_MODEL: ${MODEL:-agy default}"
 echo "REVIEW_SAVED: $OUT"

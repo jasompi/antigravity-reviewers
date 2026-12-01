@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0
+
+- Fewer tokens and no lost reviews:
+  - a built-in tool-call budget per review type (`--budget`, `AGY_REVIEW_BUDGET`);
+  - the read-only allow-list passed to agy for each run (`--settings`, merged with the user's permissions);
+  - git worktrees work inside agy (`GIT_DIR`/`GIT_WORK_TREE`, the main `.git` readable);
+  - large diffs inlined file by file within a whole-prompt cap (`AGY_REVIEW_PROMPT_LIMIT`), the rest read from one
+    file;
+  - `--previous REVIEW.md` for a follow-up round.
+- A `USAGE:` line (tokens, turns, time) from agy's JSON output; denials and failed runs are reported, not printed as
+  an empty review. JSON is read with `jq`, else `python3`; without either the script runs as before.
+- The default effort is unchanged (`high`).
+
 ## 1.1.1
 
 - Fix `agy-review.sh` on macOS's stock bash 3.2.57 (`/bin/bash`, used by `#!/usr/bin/env bash` when Homebrew bash isn't installed). It failed while parsing its arguments, before running agy:
