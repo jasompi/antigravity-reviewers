@@ -48,7 +48,7 @@ If your client can't dispatch the agents above (for example, Codex), run the rev
 A working setup needs all of these. The README has the exact JSON:
 
 1. **agy installed and signed in**: run `agy` once interactively.
-2. **agy allow-rules** in `~/.gemini/antigravity-cli/settings.json` under `permissions.allow`: read-only `command(...)` rules such as `command(git diff)` and `command(grep)`. agy runs headless, so any unapproved tool is auto-denied. Rules must be `tool(target)`; bare names are dropped.
+2. **agy allow-rules** in `~/.gemini/antigravity-cli/settings.json` under `permissions.allow`: read-only `command(...)` rules such as `command(git diff)`, `command(git --no-pager diff)`, `command(grep)`, `command(rg)` and `command(sed)` (full list in README step 2; general commands only, not repo-specific `git -C <path>` rules). agy runs headless, so any unapproved tool is auto-denied. Rules must be `tool(target)`; bare names are dropped.
 3. **`agy-review` on PATH**: a symlink to the plugin's `scripts/agy-review.sh`, e.g. in `~/.local/bin`. The plugin's `scripts/install.sh` creates it and prints the settings snippets below.
 4. **Codex**: `agy-review` needs network access, so it must run outside the sandbox. Approve it with "always allow" when Codex asks, or add `prefix_rule(pattern=["agy-review"], decision="allow")` to `~/.codex/rules/default.rules` (see the README's Codex section).
 5. **Claude Code settings** (`~/.claude/settings.json` or the project's `.claude/settings.json`): `permissions.allow: ["Bash(agy-review *)"]`, plus `sandbox.excludedCommands: ["agy-review *"]` if sandboxing is on. Excluding `"agy"` doesn't work: the sandbox matches the command Claude runs, not the programs a script starts.

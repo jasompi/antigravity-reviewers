@@ -473,16 +473,21 @@ was denied. Pre-approve agy's read-only commands in ~/.gemini/antigravity-cli/se
 under "permissions": { "allow": [ ... ] }, for example:
   "command(git diff)", "command(git log)", "command(git show)", "command(git status)",
   "command(git ls-files)", "command(git grep)", "command(git blame)",
-  "command(grep)", "command(ls)", "command(cat)", "command(head)", "command(tail)", "command(wc)"
+  "command(git --no-pager diff)", "command(git --no-pager log)", "command(git --no-pager show)",
+  "command(grep)", "command(rg)", "command(find)", "command(ls)", "command(cat)",
+  "command(head)", "command(tail)", "command(nl)", "command(wc)", "command(sed)",
+  "command(awk)", "command(pwd)", "command(which)", "command(echo)"
 Rules must be tool(target); bare names are dropped. See the plugin README.
 EOF
   elif grep -qi 'bind: operation not permitted' <<<"$ALL"; then
     cat >&2 <<'EOF'
 
 agy-review: agy could not bind a localhost port; the Claude Code sandbox is blocking it.
-Run this script as `agy-review` (a symlink on PATH) and exclude it from the sandbox in
-~/.claude/settings.json (or the project's .claude/settings.json), then restart the session:
-  { "sandbox": { "excludedCommands": ["agy-review *"] } }
+Run this script as `agy-review` (a symlink on PATH), allow it and exclude it from the
+sandbox in ~/.claude/settings.json (or the project's .claude/settings.json), then restart
+the session:
+  { "permissions": { "allow": ["Bash(agy-review *)"] },
+    "sandbox": { "excludedCommands": ["agy-review *"] } }
 Excluding "agy" alone doesn't help: the sandbox matches the command Claude runs, not
 the programs this script starts. In Codex, approve running agy-review outside the
 sandbox. See the plugin README.
@@ -497,8 +502,9 @@ EOF
 agy-review: agy could not reach or authenticate with Google. Either:
   - you are not signed in: run `agy` interactively once, then retry; or
   - the sandbox is blocking agy's network access: in Claude Code, add "agy-review *" to
-    sandbox.excludedCommands in ~/.claude/settings.json (or the project's
-    .claude/settings.json), run the script as `agy-review`, and restart the session;
+    sandbox.excludedCommands and "Bash(agy-review *)" to permissions.allow in
+    ~/.claude/settings.json (or the project's .claude/settings.json), run the script as
+    `agy-review`, and restart the session;
     in Codex, approve running agy-review outside the sandbox.
 EOF
   fi

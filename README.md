@@ -129,19 +129,32 @@ The plugin runs agy headless (`agy -p`), so agy can't ask you to approve a tool.
       "command(git ls-files)",
       "command(git grep)",
       "command(git blame)",
+      "command(git --no-pager diff)",
+      "command(git --no-pager log)",
+      "command(git --no-pager show)",
       "command(grep)",
+      "command(rg)",
+      "command(find)",
       "command(ls)",
       "command(cat)",
       "command(head)",
       "command(tail)",
-      "command(wc)"
+      "command(nl)",
+      "command(wc)",
+      "command(sed)",
+      "command(awk)",
+      "command(pwd)",
+      "command(which)",
+      "command(echo)"
     ]
   }
 }
 ```
 
 - Each rule must be `tool(target)`. agy silently drops bare names such as `"command"`.
-- `command(git diff)` is a prefix rule: it allows `git diff` with any arguments.
+- `command(git diff)` is a prefix rule: it allows `git diff` with any arguments. That's why `git --no-pager diff` needs its own rule.
+- `sed`, `awk` and `find` can also write files (`sed -i`, `find -delete`). agy uses them to read and search, and `--mode plan --sandbox` keeps the review read-only. Leave them out if you'd rather not allow them; agy then falls back to its built-in file tools, though a review that reaches for one of them is auto-denied.
+- Add only general commands here. Rules tied to one repo (`git -C /some/path …`, `npm run …`) aren't needed for reviews.
 - Don't use wildcards such as `command(*)`. Together with `--mode plan --sandbox`, these rules keep agy read-only.
 - The reviewer prompt tells agy to use only these commands and not to fetch URLs. To let it check online docs, add domain rules such as `"read_url(code.claude.com)"`.
 
