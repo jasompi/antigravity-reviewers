@@ -94,6 +94,22 @@ An exact id from `agy models` is passed through unchanged. The model used is pri
 
 > If another plugin also answers "ask gemini to review…", disable one of them to avoid ambiguous routing.
 
+## Why it spends few tokens
+
+agy re-sends the whole conversation on every turn, so a review costs roughly *turns × context*. Measured over 731
+review runs (agy's own per-turn token logs, Nov 2026):
+
+| What | Before | Change in 1.2.0 |
+|---|---|---|
+| No command budget | median 5 turns, ~227k tokens (vs 3 turns, ~106k with one) | a built-in budget per review type (`--budget`) |
+| A denied command | ~20 reviews lost with no output | the read-only allow-list is passed for each run; a denial is reported by name |
+| Diffs over the inline limit (14% of runs) | ~3× tokens (all-or-nothing) | whole file diffs inlined while they fit; the rest read from one file |
+| Git worktrees | `git` failed inside agy; ~2× tokens | `GIT_DIR`/`GIT_WORK_TREE` set and the main `.git` readable |
+| No measurement | — | a `USAGE:` line: tokens, turns and time per review |
+| Round 2 | full re-review | `--previous REVIEW.md`: agy first checks whether its earlier findings are fixed |
+
+Lower `--effort` also saves quota, but the default stays `high`; pass `--effort low` when your quota is short.
+
 ## Installation
 
 Using Codex? Do steps 1, 2 and 4 below, then see [Install in Codex](#install-in-codex).
@@ -116,7 +132,9 @@ agy
 
 ### 2. Pre-approve agy's read-only tools
 
-The plugin runs agy headless (`agy -p`), so agy can't ask you to approve a tool. Any shell command or URL fetch that isn't pre-approved is auto-denied, and the review is lost (`headless mode cannot prompt … auto-denied`). Add these rules to `~/.gemini/antigravity-cli/settings.json`, merging with what's already there:
+Optional since 1.2.0: `agy-review` passes the read-only list below to agy for each run (`--settings`, merged with your own permissions, which it keeps), so a review isn't lost to a denied `git diff` or `grep`. Add the rules yourself only for interactive agy use, or to allow more commands.
+
+The plugin runs agy headless (`agy -p`), so agy can't ask you to approve a tool. Any shell command or URL fetch that isn't pre-approved is auto-denied, and the review is lost (`headless mode cannot prompt … auto-denied`). To pre-approve them for every agy session, add these rules to `~/.gemini/antigravity-cli/settings.json`, merging with what's already there:
 
 ```json
 {
@@ -129,19 +147,32 @@ The plugin runs agy headless (`agy -p`), so agy can't ask you to approve a tool.
       "command(git ls-files)",
       "command(git grep)",
       "command(git blame)",
+      "command(git --no-pager diff)",
+      "command(git --no-pager log)",
+      "command(git --no-pager show)",
       "command(grep)",
+      "command(rg)",
+      "command(find)",
       "command(ls)",
       "command(cat)",
       "command(head)",
       "command(tail)",
-      "command(wc)"
+      "command(nl)",
+      "command(wc)",
+      "command(sed)",
+      "command(awk)",
+      "command(pwd)",
+      "command(which)",
+      "command(echo)"
     ]
   }
 }
 ```
 
 - Each rule must be `tool(target)`. agy silently drops bare names such as `"command"`.
-- `command(git diff)` is a prefix rule: it allows `git diff` with any arguments.
+- `command(git diff)` is a prefix rule: it allows `git diff` with any arguments. That's why `git --no-pager diff` needs its own rule.
+- `sed`, `awk` and `find` can also write files (`sed -i`, `find -delete`). agy uses them to read and search, and `--mode plan --sandbox` keeps the review read-only. Leave them out if you'd rather not allow them; agy then falls back to its built-in file tools, though a review that reaches for one of them is auto-denied.
+- Add only general commands here. Rules tied to one repo (`git -C /some/path …`, `npm run …`) aren't needed for reviews.
 - Don't use wildcards such as `command(*)`. Together with `--mode plan --sandbox`, these rules keep agy read-only.
 - The reviewer prompt tells agy to use only these commands and not to fetch URLs. To let it check online docs, add domain rules such as `"read_url(code.claude.com)"`.
 
@@ -253,8 +284,12 @@ Optional environment variables:
 |---|---|---|
 | `AGY_REVIEW_MODEL` | agy default | model passed to `agy --model` (see `agy models`) |
 | `AGY_REVIEW_EFFORT` | `high` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `AGY_REVIEW_BUDGET` | 10 / 8 / 4 | tool calls agy may make: code scopes / `--context-file` and `--repo` / documents (`--budget`) |
 | `AGY_REVIEW_TIMEOUT` | `12m` | agy `--print-timeout`; keep it under 15m (the Bash tool limit) |
 | `AGY_REVIEW_OUT_DIR` | `$TMPDIR/agy-reviews` | where raw reviews are saved |
+| `AGY_REVIEW_INLINE_LIMIT` | 100 KiB | review material inlined in the prompt; the rest is read from files |
+| `AGY_REVIEW_PROMPT_LIMIT` | `120000` | cap on the whole prompt (one `-p` argument; Linux allows 128 KiB) |
+| `AGY_SETTINGS_FILE` | `~/.gemini/antigravity-cli/settings.json` | agy settings whose permissions are merged with the read-only list |
 
 You can also ask for these in plain language, e.g. "ask agy to review with max effort".
 
@@ -264,7 +299,7 @@ You can also ask for these in plain language, e.g. "ask agy to review with max e
 agy-review <code|security|architecture|design|test> \
   [--uncommitted | --staged | --last-commit | --range A..B | --branch [BASE] |
    --files PATH... | --repo | --context-file FILE] \
-  [--ref FILE[=LABEL] ...] [--focus "text"] [--model M] [--effort E]
+  [--ref FILE[=LABEL] ...] [--focus "text"] [--model M] [--effort E] [--budget N] [--previous REVIEW.md]
 
 agy-review <resume|plan|idea|report|presentation|document> --doc FILE \
   [--ref FILE[=LABEL] ...] [--focus "text"] [--model M] [--effort E]
@@ -286,11 +321,11 @@ Tests run offline against a mock agy: `tests/run-tests.sh`. They use the bash th
 | Problem | Fix |
 |---|---|
 | `agy` not found | Install it (step 1) and make sure `~/.local/bin` is on your `PATH`. |
-| `headless mode cannot prompt … auto-denied` | agy wanted a tool you haven't pre-approved. Add `tool(target)` allow-rules (step 2). |
+| `headless mode cannot prompt … auto-denied` / `agy was denied` | The script allows read-only commands for each run, so agy reached for something else (a pipe, a redirect, `git -C`). Retry once, or add a `tool(target)` rule (step 2). |
 | `agy-review: command not found` | Create the symlink (step 4). Re-create it after plugin updates. |
 | `bind: operation not permitted` | The Claude Code sandbox is blocking agy. Exclude `agy-review *` (step 5), run the review as plain `agy-review …`, and restart the session. |
 | Eligibility / 401 / 403 / network errors | Run `agy` interactively to sign in again. With sandboxing on, it can also mean the sandbox is blocking agy's network access (step 5). |
-| Review times out | Narrow the scope, use `--effort medium`, or raise `AGY_REVIEW_TIMEOUT` (max ~14m). |
+| Review times out | Narrow the scope, lower `--budget`, use `--effort medium`, or raise `AGY_REVIEW_TIMEOUT` (max ~14m). |
 | "Nothing to review" | The working tree is clean. Ask for the last commit, the branch, or specific files. |
 | `cannot convert … to text` (exit 4) | Install a converter ([above](#document-converters-optional)), or review a Markdown export of the document. |
 | `cannot resolve model` (exit 2) | Use an alias from the table above, or an exact id from `agy models`. |

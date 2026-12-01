@@ -60,7 +60,7 @@ agy-review <type> --doc <file> [--ref <file>=<label> ...] [--focus "..."] [--mod
 
 | Exit | Meaning |
 |---|---|
-| 0 | ok; output ends with `REVIEWER_MODEL:` and `REVIEW_SAVED:` lines |
+| 0 | ok; output ends with `USAGE:` (when available), `REVIEWER_MODEL:` and `REVIEW_SAVED:` lines |
 | 2 | usage error, or an unknown model (the list of models is printed) |
 | 3 | the document is empty |
 | 4 | can't convert the document to text: relay the install hint, or use a Markdown export |
@@ -106,7 +106,7 @@ Ask for any **Needs your input** values at the same time.
 
 ## 8. Offer a re-review
 
-Offer one re-run of the same review on the revised document, with the same model, to confirm the fixes. Suggest stopping after two rounds; after that, reviewers tend to trade style preferences.
+Offer one re-run of the same review on the revised document, with the same model and `--previous <the REVIEW_SAVED path>`, to confirm the fixes. Suggest stopping after two rounds; after that, reviewers tend to trade style preferences.
 
 ## Setup
 

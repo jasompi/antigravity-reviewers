@@ -226,6 +226,122 @@ for model in "" "--model Opus"; do
   done
 done
 
+# --- 1.2.0: budget, per-run allow-list, JSON usage, denials, worktrees, packing, --previous ---
+CWD="$T/repo" run -- code --last-commit
+expect "code scopes get a budget of 10" has "$T/prompt" "at most 10 tool calls"
+expect "USAGE line from agy's JSON" has <(echo "$OUT") "USAGE: input=1200 cached=5000 output=300 thinking=40 turns=3 time=7s"
+expect "  the review is still printed" has <(echo "$OUT") "Mock review."
+expect "  --output-format json is passed" "$BASH" -c "grep -qx -- '--output-format' '$T/args' && grep -qx json '$T/args'"
+expect "  --settings carries the read-only allow-list" "$BASH" -c "grep -qx -- '--settings' '$T/args' && grep -qF 'command(git diff)' '$T/args' && grep -qF 'command(rg)' '$T/args'"
+CWD="$T/repo" run -- architecture --context-file "$T/docs/design.md"
+expect "--context-file gets a budget of 8" has "$T/prompt" "at most 8 tool calls"
+run -- resume --doc "$T/docs/resume.md"
+expect "documents get a budget of 4" has "$T/prompt" "at most 4 tool calls"
+run -- resume --doc "$T/docs/resume.md" --budget 2
+expect "--budget overrides the default" has "$T/prompt" "at most 2 tool calls"
+run AGY_REVIEW_BUDGET=7 -- resume --doc "$T/docs/resume.md"
+expect "AGY_REVIEW_BUDGET sets the default" has "$T/prompt" "at most 7 tool calls"
+run -- resume --doc "$T/docs/resume.md" --budget lots;  expect_code "a non-numeric budget is rejected" 2
+
+printf '{"model":"x","permissions":{"allow":["command(make)"],"deny":["command(rm)"]}}\n' > "$T/agy-settings.json"
+run AGY_SETTINGS_FILE="$T/agy-settings.json" -- resume --doc "$T/docs/resume.md"
+expect "the user's allow rules are kept" has "$T/args" "command(make)"
+expect "  and their deny rules" has "$T/args" '"deny":["command(rm)"]'
+expect "  next to the plugin's list" has "$T/args" "command(nl)"
+printf 'not json' > "$T/bad-settings.json"
+run AGY_SETTINGS_FILE="$T/bad-settings.json" -- resume --doc "$T/docs/resume.md"
+expect_code "unreadable agy settings still run" 0
+expect "  with the plugin's list" has "$T/args" "command(git log)"
+
+run MOCK_AGY_DENY=1 -- resume --doc "$T/docs/resume.md"
+expect_code "a denied tool (empty review) is an error" 1
+expect "  naming what was denied" has <(echo "$ERR") "agy was denied: Bash"
+expect "  with the allow-list hint" has <(echo "$ERR") "already allows agy's read-only commands"
+run MOCK_AGY_STATUS=ERROR -- resume --doc "$T/docs/resume.md"
+expect_code "a status other than SUCCESS is an error" 1
+
+run -- resume --doc "$T/docs/resume.md" --previous "$T/docs/jd.md"
+expect "--previous adds the follow-up instructions" has "$T/prompt" "## Follow-up round"
+expect "  and the earlier review" has "$T/prompt" "<previous_review path=\"$T/docs/jd.md\">"
+run -- resume --doc "$T/docs/resume.md" --previous "$T/docs/none.md"; expect_code "a missing --previous is rejected" 2
+
+# Worktrees: git env and the common .git for agy.
+command git -C "$T/repo" worktree add -q "$T/wt" main 2>/dev/null
+export MOCK_AGY_ENV="$T/agy-env"
+CWD="$T/wt" run -- code --last-commit
+expect_code "review inside a worktree" 0
+expect "  GIT_DIR points at the worktree's git dir" "$BASH" -c "grep -q '^GIT_DIR=/.*/worktrees/wt$' '$T/agy-env'"
+expect "  GIT_WORK_TREE is the worktree" "$BASH" -c "grep -q '^GIT_WORK_TREE=.*/wt$' '$T/agy-env'"
+expect "  the common .git is on agy's workspace" "$BASH" -c "grep -q '/repo/.git$' '$T/args'"
+CWD="$T/repo" run -- code --last-commit
+expect "no git env outside a worktree" "$BASH" -c "grep -qx 'GIT_DIR=' '$T/agy-env'"
+unset MOCK_AGY_ENV
+
+# Large diffs: whole file sections are inlined while they fit; an oversized first file is skipped.
+git init -q "$T/big" && printf 'base\n' > "$T/big/a.txt" && printf 'base\n' > "$T/big/b.txt" \
+  && command git -C "$T/big" add -A && command git -C "$T/big" -c user.name=t -c user.email=t@t commit -qm init
+awk 'BEGIN { for (i = 0; i < 4000; i++) print "BIGLINE " i }' > "$T/big/a.txt"
+printf 'base\nSMALLCHANGE\n' > "$T/big/b.txt"
+CWD="$T/big" run AGY_REVIEW_INLINE_LIMIT=8000 MOCK_AGY_POINTERS="$T/pointers" -- code --uncommitted
+expect "a small file after an oversized one is inlined" has "$T/prompt" "+SMALLCHANGE"
+expect "  pointed-to files exist while agy runs" "$BASH" -c "grep -q '^readable .*/rest.diff' '$T/pointers' && ! grep -q '^missing' '$T/pointers'"
+expect "  the oversized one is not" "$BASH" -c "! grep -q 'BIGLINE 3999' '$T/prompt'"
+expect "  and is pointed to in rest.diff" "$BASH" -c "grep -q 'rest.diff' '$T/prompt' && grep -qF -- '- a.txt (+4000 -1' '$T/prompt'"
+expect "  changed files are listed" has "$T/prompt" "- b.txt (+1 -0)"
+command git -C "$T/big" add -A
+CWD="$T/big" run AGY_REVIEW_INLINE_LIMIT=8000 -- code --staged
+expect "--staged overflow goes to rest.diff too" "$BASH" -c "grep -q 'rest.diff' '$T/prompt' && grep -q '+SMALLCHANGE' '$T/prompt'"
+
+# The whole prompt stays under the cap, even with many untracked files and a long focus.
+git init -q "$T/many" && printf 'x\n' > "$T/many/k" && command git -C "$T/many" add k \
+  && command git -C "$T/many" -c user.name=t -c user.email=t@t commit -qm init
+i=1; while [[ $i -le 1500 ]]; do : > "$T/many/untracked-file-number-$i.txt"; i=$((i + 1)); done
+LONGFOCUS="$(awk 'BEGIN { for (i = 0; i < 2000; i++) printf "focus words %d ", i }')"
+CWD="$T/many" run AGY_REVIEW_PROMPT_LIMIT=12000 -- code --uncommitted --focus "$LONGFOCUS"
+expect_code "an untracked-only review runs" 0
+expect "  the prompt stays under AGY_REVIEW_PROMPT_LIMIT" "$BASH" -c "[[ \$(wc -c < '$T/prompt') -le 12000 ]]"
+expect "  the untracked list becomes a pointer" "$BASH" -c "grep -q 'untracked.txt' '$T/prompt' && ! grep -q 'untracked-file-number-1500' '$T/prompt'"
+expect "  the focus becomes a pointer" "$BASH" -c "grep -q 'focus.txt' '$T/prompt' && ! grep -q 'focus words 1999' '$T/prompt'"
+
+# JSON fallbacks: python3 without jq, and text mode with neither.
+for kind in py none; do
+  mkdir -p "$T/$kind-bin"
+  for f in "$T/minbin"/*; do ln -sf "$(readlink "$f")" "$T/$kind-bin/$(basename "$f")"; done
+  ln -sf "$HERE/mock-agy" "$T/$kind-bin/agy"
+done
+PY3="$(command -v python3 || true)"
+if [[ -n "$PY3" ]]; then
+  ln -sf "$PY3" "$T/py-bin/python3"
+  OUT="$(cd "$T/nogit" && env PATH="$T/py-bin" "$T/py-bin/bash" "$SCRIPT" resume --doc "$T/docs/resume.md" 2>"$T/stderr")"; CODE=$?; ERR="$(cat "$T/stderr")"
+  expect_code "python3 parses agy's JSON when jq is missing" 0
+  expect "  USAGE from python3" has <(echo "$OUT") "USAGE: input=1200 cached=5000 output=300 thinking=40 turns=3 time=7s"
+  expect "  --settings from python3" has "$T/args" "command(git blame)"
+else
+  ok "python3 fallback skipped (no python3)"
+fi
+OUT="$(cd "$T/nogit" && env PATH="$T/none-bin" "$T/none-bin/bash" "$SCRIPT" resume --doc "$T/docs/resume.md" 2>"$T/stderr")"; CODE=$?; ERR="$(cat "$T/stderr")"
+expect_code "text mode without jq or python3" 0
+expect "  warns once" has <(echo "$ERR") "neither jq nor python3"
+expect "  still prints the review" has <(echo "$OUT") "Mock review."
+expect "  no --output-format" "$BASH" -c "! grep -qx -- '--output-format' '$T/args'"
+
+run MOCK_AGY_DENY=partial -- resume --doc "$T/docs/resume.md"
+expect_code "a review with a denied tool still succeeds" 0
+expect "  and names the denial" has <(echo "$ERR") "agy was denied: Bash"
+run AGY_REVIEW_INLINE_LIMIT=10 MOCK_AGY_POINTERS="$T/pointers" -- resume --doc "$T/docs/resume.md" --previous "$T/docs/jd.md"
+expect "an oversized --previous is read from agy's workspace" "$BASH" -c "grep -q 'Read it from: .*/previous-review.md' '$T/prompt'"
+expect "  and every pointed-to file exists while agy runs" "$BASH" -c "grep -q '^readable .*/previous-review.md' '$T/pointers' && ! grep -q '^missing' '$T/pointers'"
+run AGY_REVIEW_PROMPT_LIMIT=5000 -- resume --doc "$T/docs/resume.md" --ref "$T/docs/jd.md" --ref "$T/docs/jd.md" --ref "$T/docs/jd.md" --ref "$T/docs/jd.md" --ref "$T/docs/jd.md" --ref "$T/docs/jd.md"
+expect_code "a prompt over the cap is refused" 2
+expect "  with a clear message" has <(echo "$ERR") "over AGY_REVIEW_PROMPT_LIMIT"
+command git -C "$T/big" config core.quotePath true
+printf 'quoted\n' > "$T/big/café.md"; command git -C "$T/big" add "café.md"
+CWD="$T/big" run -- code --staged
+expect "a git-quoted file name is still listed" has "$T/prompt" 'caf\303\251.md'
+
+CWD="$T/big" run AGY_REVIEW_INLINE_LIMIT=1 -- code --staged
+expect "no empty review_context when nothing fits" "$BASH" -c "! grep -q '<review_context>' '$T/prompt' && grep -q 'rest.diff' '$T/prompt'"
+
 echo
 echo "$PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

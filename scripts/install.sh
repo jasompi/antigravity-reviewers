@@ -57,7 +57,10 @@ cat <<'EOF'
      { "permissions": { "allow": [
          "command(git diff)", "command(git log)", "command(git show)", "command(git status)",
          "command(git ls-files)", "command(git grep)", "command(git blame)",
-         "command(grep)", "command(ls)", "command(cat)", "command(head)", "command(tail)", "command(wc)"
+         "command(git --no-pager diff)", "command(git --no-pager log)", "command(git --no-pager show)",
+         "command(grep)", "command(rg)", "command(find)", "command(ls)", "command(cat)",
+         "command(head)", "command(tail)", "command(nl)", "command(wc)", "command(sed)",
+         "command(awk)", "command(pwd)", "command(which)", "command(echo)"
      ] } }
 
    Claude Code, ~/.claude/settings.json — run agy-review without prompts, outside the sandbox:

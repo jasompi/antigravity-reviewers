@@ -76,7 +76,7 @@ Run it as **one standalone command**: no `cd`, no `&&` / `;` / pipes, no `$(...)
 If `agy-review` isn't on `PATH`, run the script by its path instead: the one the dispatcher gave you, else `"${CLAUDE_PLUGIN_ROOT}/scripts/agy-review.sh"`, else locate it with
 `find ~/.claude/plugins -path '*antigravity-reviewers/scripts/agy-review.sh' 2>/dev/null | head -1`.
 
-Optional: `--model <name>` and `--effort low|medium|high|xhigh|max` if the user asks for them (defaults: agy's default model, `high` effort). `--model` takes an exact id from `agy models` or an alias: `opus`, `sonnet`, `gemini`, `flash`, `gpt-oss`.
+Optional: `--model <name>` and `--effort low|medium|high|xhigh|max` if the user asks for them (defaults: agy's default model, `high` effort). The script gives agy a tool-call budget itself (10 calls for code scopes, 8 for `--context-file` and `--repo`); don't write one into `--focus`, and pass `--budget N` only if the user asks. `--model` takes an exact id from `agy models` or an alias: `opus`, `sonnet`, `gemini`, `flash`, `gpt-oss`.
 
 Exit codes: `0` ok · `3` nothing to review (tell the user and suggest another scope) · `124` timeout (suggest a narrower scope or lower effort) · `127` agy not installed · anything else: agy error, relay stderr.
 
@@ -86,7 +86,7 @@ If the script fails with a sandbox error (`bind: operation not permitted`, or a 
 
 1. A one-line header: `Antigravity test review of <scope>: <Verdict>`.
 2. agy's findings grouped by severity (Critical → High → Medium → Low). If the review is under about 150 lines, show it verbatim. If it's longer, condense each finding to its location, title and one-line gist, keeping every Critical and High finding.
-3. The `REVIEW_SAVED:` path, so the user can read the full text.
+3. The `REVIEW_SAVED:` path, so the user can read the full text, and the `USAGE:` line (tokens, turns, time) when the script prints one.
 4. **Claude's take**: a short, honest triage. For each Critical/High finding, say whether you agree, disagree (with the evidence, e.g. a `file:line` showing it's already handled), or can't tell. Don't be defensive. Agree when agy is right.
 
 ## Step 4: ask how to proceed
@@ -98,4 +98,4 @@ Offer:
 4. Discuss a finding
 5. Dismiss the review
 
-After the user picks, outline the changes, get approval, implement, and offer to re-run the same agy review to confirm the fixes.
+After the user picks, outline the changes, get approval, implement, and offer to re-run the same agy review with `--previous <the REVIEW_SAVED path>`, so agy first checks whether its findings are fixed.
