@@ -212,15 +212,36 @@ list_models() {
   [[ -s "$cache" ]] && cat "$cache"
 }
 
-# The effort level of the model chosen in agy itself (settings.json "model",
-# e.g. "Gemini 4 Neon (Medium)" or "gemini-4-neon-medium"), lowercase; empty if unknown.
+# JSON tooling: jq, else python3. Without either, settings are read as text and
+# the run has no usage, per-run allow-list or denial details (warned below).
+JSON_TOOL=""
+if command -v jq >/dev/null 2>&1; then JSON_TOOL=jq
+elif command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then JSON_TOOL=python3
+fi
+
+# The top-level "model" string in agy's settings.json; empty if missing or unreadable.
+# Without jq or python3, the first one-line "model": "..." in the file.
+agy_settings_model() {
+  [[ -f "$SETTINGS_FILE" && -r "$SETTINGS_FILE" ]] || return 0
+  case "$JSON_TOOL" in
+    jq) jq -r 'if type == "object" and (.model | type) == "string" then .model else empty end' \
+          "$SETTINGS_FILE" 2>/dev/null ;;
+    python3) python3 -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+m = d.get("model") if isinstance(d, dict) else None
+print(m if isinstance(m, str) else "")' "$SETTINGS_FILE" 2>/dev/null ;;
+    *) grep -oE '"model"[[:space:]]*:[[:space:]]*"[^"]*"' "$SETTINGS_FILE" 2>/dev/null | head -1 \
+         | sed -E 's/^"model"[[:space:]]*:[[:space:]]*"(.*)"$/\1/' ;;
+  esac
+}
+
+# The effort level of the model chosen in agy itself (e.g. "Gemini 4 Neon (Medium)"
+# or "gemini-4-neon-medium"), lowercase; empty if unknown.
 # Only a "(Level)" or "-level" ending counts, so "Gemini 4 Pro Max" has no level.
 agy_effort() {
-  [[ -f "$SETTINGS_FILE" ]] || return 0
-  grep -oE '"model"[[:space:]]*:[[:space:]]*"[^"]*"' "$SETTINGS_FILE" 2>/dev/null | head -1 \
-    | tr '[:upper:]' '[:lower:]' \
-    | sed -nE -e 's/.*\((low|medium|high|xhigh|max)\)"$/\1/p' \
-              -e 's/.*-(low|medium|high|xhigh|max)"$/\1/p'
+  agy_settings_model | head -1 | tr '[:upper:]' '[:lower:]' \
+    | sed -nE -e 's/.*\((low|medium|high|xhigh|max)\)$/\1/p' \
+              -e 's/.*-(low|medium|high|xhigh|max)$/\1/p'
 }
 
 # Picks the newest model whose id matches $1 (a regex), at the effort closest
@@ -597,11 +618,8 @@ NAME="$(tr -c 'A-Za-z0-9._-' '-' <<<"$NAME" | sed 's/-*$//')"
 OUT="$OUT_DIR/$NAME-$TYPE${MODEL:+-$MODEL}-$(date +%Y%m%d-%H%M%S).md"
 ERR="$WORK/agy.err"
 
-# JSON tooling: jq, else python3. Without either, run as before (no usage, no denial details).
-JSON_TOOL=""
-if command -v jq >/dev/null 2>&1; then JSON_TOOL=jq
-elif command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then JSON_TOOL=python3
-else
+# JSON_TOOL is set above. Without jq or python3, run as before (no usage, no denial details).
+if [[ -z "$JSON_TOOL" ]]; then
   echo "agy-review: neither jq nor python3 found; running without usage reporting, the per-run allow-list or denial details." >&2
 fi
 

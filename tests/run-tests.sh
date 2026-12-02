@@ -135,6 +135,15 @@ expect "agy's model with no level falls back to high" has "$T/args" "claude-opus
 printf '{"model": "Gemini 4 Pro Max"}\n' > "$T/bare-settings.json"
 run AGY_SETTINGS_FILE="$T/bare-settings.json" -- plan --doc "$T/docs/resume.md" --model gemini-4-argon
 expect "a bare trailing word in agy's model is not a level" has "$T/args" "gemini-4-argon-high"
+printf '{\n  "model":\n    "Claude Opus 5.5 (Medium)"\n}\n' > "$T/split-settings.json"
+run AGY_SETTINGS_FILE="$T/split-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect "agy's model split over two lines is read" has "$T/args" "claude-opus-5-5-medium"
+printf '{"mcp":{"x":{"model":"Claude Opus 5.5 (Low)"}},"model":"Claude Opus 5.5 (Medium)"}\n' > "$T/nested-settings.json"
+run AGY_SETTINGS_FILE="$T/nested-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect "a nested \"model\" key is ignored" has "$T/args" "claude-opus-5-5-medium"
+printf '{"mcp":{"x":{"model":"Claude Opus 5.5 (Low)"}}}\n' > "$T/nested-only-settings.json"
+run AGY_SETTINGS_FILE="$T/nested-only-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect "  even with no top-level model (high)" has "$T/args" "claude-opus-5-5-high"
 if [[ $(id -u) -ne 0 ]]; then
   printf '{"model": "Claude Opus 5.5 (Low)"}\n' > "$T/locked-settings.json"; chmod 000 "$T/locked-settings.json"
   run AGY_SETTINGS_FILE="$T/locked-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
@@ -377,6 +386,8 @@ if [[ -n "$PY3" ]]; then
   expect_code "python3 parses agy's JSON when jq is missing" 0
   expect "  USAGE from python3" has <(echo "$OUT") "USAGE: input=1200 cached=5000 output=300 thinking=40 turns=3 time=7s"
   expect "  --settings from python3" has "$T/args" "command(git blame)"
+  ( cd "$T/nogit" && env PATH="$T/py-bin" AGY_SETTINGS_FILE="$T/nested-settings.json" "$T/py-bin/bash" "$SCRIPT" plan --doc "$T/docs/resume.md" --model opus ) >/dev/null 2>"$T/stderr"; CODE=$?; ERR="$(cat "$T/stderr")"
+  expect "  python3 reads the top-level model, not a nested one" has "$T/args" "claude-opus-5-5-medium"
 else
   ok "python3 fallback skipped (no python3)"
 fi
@@ -385,6 +396,8 @@ expect_code "text mode without jq or python3" 0
 expect "  warns once" has <(echo "$ERR") "neither jq nor python3"
 expect "  still prints the review" has <(echo "$OUT") "Mock review."
 expect "  no --output-format" "$BASH" -c "! grep -qx -- '--output-format' '$T/args'"
+( cd "$T/nogit" && env PATH="$T/none-bin" AGY_SETTINGS_FILE="$T/medium-settings.json" "$T/none-bin/bash" "$SCRIPT" plan --doc "$T/docs/resume.md" --model opus ) >/dev/null 2>"$T/stderr"; CODE=$?; ERR="$(cat "$T/stderr")"
+expect "  agy's model level is read as text" has "$T/args" "claude-opus-5-5-medium"
 
 run MOCK_AGY_DENY=partial -- resume --doc "$T/docs/resume.md"
 expect_code "a review with a denied tool still succeeds" 0
