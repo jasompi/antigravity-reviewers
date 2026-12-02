@@ -30,7 +30,7 @@
 #
 # Environment:
 #   AGY_REVIEW_MODEL    model or alias (default: agy's default)
-#   AGY_REVIEW_EFFORT   low|medium|high|xhigh|max (default: high)
+#   AGY_REVIEW_EFFORT   low|medium|high|xhigh|max (default: none; agy's own setting)
 #   AGY_REVIEW_BUDGET   default for --budget
 #   AGY_REVIEW_TIMEOUT  agy --print-timeout (default: 12m)
 #   AGY_REVIEW_OUT_DIR  where reviews are saved (default: $TMPDIR/agy-reviews)
@@ -38,7 +38,9 @@
 #   AGY_REVIEW_PROMPT_LIMIT  cap on the whole prompt, one -p argument (default: 120000;
 #                            Linux allows 128 KiB per argument)
 #   AGY_SETTINGS_FILE   agy's settings, whose permissions are merged with the
-#                       plugin's read-only allow-list (default: ~/.gemini/antigravity-cli/settings.json)
+#                       plugin's read-only allow-list, and whose "model" sets the effort
+#                       a model alias resolves to when no effort is given
+#                       (default: ~/.gemini/antigravity-cli/settings.json)
 #
 # Exit codes: 0 ok, 2 usage, 3 nothing to review, 4 cannot convert a document,
 #             124 timeout, 127 agy not installed, other = agy's exit code.
@@ -87,7 +89,7 @@ SCOPE=""; RANGE=""; BASE=""; CONTEXT_FILE=""; DOC=""; FOCUS=""; PREVIOUS=""
 BUDGET="${AGY_REVIEW_BUDGET:-}"
 FILES=(); REFS=(); REF_LABELS=()
 MODEL="${AGY_REVIEW_MODEL:-}"
-EFFORT="${AGY_REVIEW_EFFORT:-high}"
+EFFORT="${AGY_REVIEW_EFFORT:-}"  # empty: no --effort, agy uses its own setting
 TIMEOUT="${AGY_REVIEW_TIMEOUT:-12m}"
 
 need_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
@@ -139,7 +141,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "$EFFORT" in low|medium|high|xhigh|max) ;; *) die "unknown effort '$EFFORT' (expected low|medium|high|xhigh|max)" ;; esac
+case "$EFFORT" in ""|low|medium|high|xhigh|max) ;; *) die "unknown effort '$EFFORT' (expected low|medium|high|xhigh|max)" ;; esac
 
 if [[ $DOC_TYPE -eq 1 ]]; then
   [[ "$SCOPE" == doc ]] || die "a $TYPE review needs --doc FILE${SCOPE:+ (got --$SCOPE)}"
@@ -210,20 +212,56 @@ list_models() {
   [[ -s "$cache" ]] && cat "$cache"
 }
 
+# JSON tooling: jq, else python3. Without either, settings are read as text and
+# the run has no usage, per-run allow-list or denial details (warned below).
+JSON_TOOL=""
+if command -v jq >/dev/null 2>&1; then JSON_TOOL=jq
+elif command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then JSON_TOOL=python3
+fi
+
+# The top-level "model" string in agy's settings.json; empty if missing or unreadable.
+# Without jq or python3, the first one-line "model": "..." in the file.
+agy_settings_model() {
+  [[ -f "$SETTINGS_FILE" && -r "$SETTINGS_FILE" ]] || return 0
+  case "$JSON_TOOL" in
+    jq) jq -r 'if type == "object" and (.model | type) == "string" then .model else empty end' \
+          "$SETTINGS_FILE" 2>/dev/null ;;
+    python3) python3 -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+m = d.get("model") if isinstance(d, dict) else None
+print(m if isinstance(m, str) else "")' "$SETTINGS_FILE" 2>/dev/null ;;
+    *) grep -oE '"model"[[:space:]]*:[[:space:]]*"[^"]*"' "$SETTINGS_FILE" 2>/dev/null | head -1 \
+         | sed -E 's/^"model"[[:space:]]*:[[:space:]]*"(.*)"$/\1/' ;;
+  esac
+}
+
+# The effort level of the model chosen in agy itself (e.g. "Gemini 4 Neon (Medium)"
+# or "gemini-4-neon-medium"), lowercase; empty if unknown.
+# Only a "(Level)" or "-level" ending counts, so "Gemini 4 Pro Max" has no level.
+agy_effort() {
+  agy_settings_model | head -1 | tr '[:upper:]' '[:lower:]' \
+    | sed -nE -e 's/.*\((low|medium|high|xhigh|max)\)$/\1/p' \
+              -e 's/.*-(low|medium|high|xhigh|max)$/\1/p'
+}
+
 # Picks the newest model whose id matches $1 (a regex), at the effort closest
-# to $EFFORT.
+# to $EFFORT, or with no --effort to the level chosen in agy (else high).
+# Fallbacks prefer cheaper levels: xhigh and max come last unless asked for.
 pick_model() {
-  local ids base e pref
+  local ids base e pref want="$EFFORT"
   ids="$(list_models | grep -E "$1")" || return 1
-  base="$(sed -E 's/-(low|medium|high)$//' <<<"$ids" | sort -uV | tail -1)"
-  case "$EFFORT" in
-    low)    pref="low medium high" ;;
-    medium) pref="medium high low" ;;
-    *)      pref="high medium low" ;;
+  base="$(sed -E 's/-(low|medium|high|xhigh|max)$//' <<<"$ids" | sort -uV | tail -1)"
+  [[ -n "$want" ]] || want="$(agy_effort)"
+  case "$want" in
+    low)    pref="low medium high xhigh max" ;;
+    medium) pref="medium high low xhigh max" ;;
+    xhigh)  pref="xhigh high max medium low" ;;
+    max)    pref="max xhigh high medium low" ;;
+    *)      pref="high medium low xhigh max" ;;
   esac
   for e in $pref; do
     if grep -qx "$base-$e" <<<"$ids"; then
-      [[ "$e" == "$EFFORT" ]] || echo "agy-review: $base has no '$EFFORT' variant; using $base-$e." >&2
+      [[ -z "$want" || "$e" == "$want" ]] || echo "agy-review: $base has no '$want' variant; using $base-$e." >&2
       echo "$base-$e"; return 0
     fi
   done
@@ -241,8 +279,8 @@ resolve_model() {
     gemini|gemini-pro|pro)         re='^gemini-.*-pro(-|$)' ;;
     flash|gemini-flash)            re='^gemini-.*-flash(-|$)' ;;
     gpt-oss|gptoss|oss|openai|gpt) re='^gpt-oss-' ;;
-    *-low|*-medium|*-high)         return 0 ;;  # an exact id: pass through
-    *)                             alias=0; re="^${MODEL//./\\.}(-(low|medium|high))?$" ;;
+    *-low|*-medium|*-high|*-xhigh|*-max) return 0 ;;  # an exact id: pass through
+    *)                             alias=0; re="^${MODEL//./\\.}(-(low|medium|high|xhigh|max))?$" ;;
   esac
   if picked="$(pick_model "$re")"; then
     MODEL="$picked"
@@ -260,7 +298,7 @@ resolve_model
 
 # agy rejects an effort that conflicts with the model id's suffix
 # (`--model x-medium --effort high`), so the suffix wins.
-if [[ "$MODEL" =~ -(low|medium|high)$ ]]; then
+if [[ -n "$EFFORT" && "$MODEL" =~ -(low|medium|high|xhigh|max)$ ]]; then
   [[ "${BASH_REMATCH[1]}" == "$EFFORT" ]] || EFFORT="${BASH_REMATCH[1]}"
 fi
 
@@ -580,11 +618,8 @@ NAME="$(tr -c 'A-Za-z0-9._-' '-' <<<"$NAME" | sed 's/-*$//')"
 OUT="$OUT_DIR/$NAME-$TYPE${MODEL:+-$MODEL}-$(date +%Y%m%d-%H%M%S).md"
 ERR="$WORK/agy.err"
 
-# JSON tooling: jq, else python3. Without either, run as before (no usage, no denial details).
-JSON_TOOL=""
-if command -v jq >/dev/null 2>&1; then JSON_TOOL=jq
-elif command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then JSON_TOOL=python3
-else
+# JSON_TOOL is set above. Without jq or python3, run as before (no usage, no denial details).
+if [[ -z "$JSON_TOOL" ]]; then
   echo "agy-review: neither jq nor python3 found; running without usage reporting, the per-run allow-list or denial details." >&2
 fi
 
@@ -658,7 +693,8 @@ if [[ $IN_GIT -eq 1 ]]; then
   fi
 fi
 
-ARGS=(--mode plan --sandbox --effort "$EFFORT" --print-timeout "$TIMEOUT")
+ARGS=(--mode plan --sandbox --print-timeout "$TIMEOUT")
+[[ -n "$EFFORT" ]] && ARGS+=(--effort "$EFFORT")
 for d in ${ADD_DIRS[@]+"${ADD_DIRS[@]}"}; do ARGS+=(--add-dir "$d"); done
 [[ -n "$MODEL" ]] && ARGS+=(--model "$MODEL")
 if [[ -n "$JSON_TOOL" ]]; then
@@ -666,7 +702,7 @@ if [[ -n "$JSON_TOOL" ]]; then
   ARGS+=(--output-format json)
 fi
 
-echo "agy-review: running $TYPE review of $DESC (effort=$EFFORT, budget=$BUDGET, timeout=$TIMEOUT${MODEL:+, model=$MODEL}${REFS[0]:+, refs=${#REFS[@]}})..." >&2
+echo "agy-review: running $TYPE review of $DESC (effort=${EFFORT:-agy default}, budget=$BUDGET, timeout=$TIMEOUT${MODEL:+, model=$MODEL}${REFS[0]:+, refs=${#REFS[@]}})..." >&2
 
 RAW="$WORK/agy.out"
 ${AGY_ENV[@]+"${AGY_ENV[@]}"} agy "${ARGS[@]}" -p "$(cat "$PROMPT_FILE")" > "$RAW" 2> "$ERR"

@@ -79,7 +79,7 @@ Document reviews run in your main conversation, not in a subagent, because that'
 
 ### Choosing the reviewer model
 
-Say it in the request ("ask opus via agy…", "with gpt-oss") or pass `--model`. Aliases resolve against `agy models` (cached for a day) and pick the newest matching model at your effort level, or the nearest level that exists:
+Say it in the request ("ask opus via agy…", "with gpt-oss") or pass `--model`. Aliases resolve against `agy models` (cached for a day) and pick the newest matching model at your effort level: `--effort`, else `AGY_REVIEW_EFFORT`, else the level of the model chosen in agy (`AGY_SETTINGS_FILE`), else `high`. If the model has no variant at that level, a nearby one is used, moving up to `xhigh` or `max` only when you asked for one of those or the model has nothing at `high` or below:
 
 | Alias | Resolves to (example) |
 |---|---|
@@ -108,7 +108,7 @@ review runs (agy's own per-turn token logs, Nov 2026):
 | No measurement | — | a `USAGE:` line: tokens, turns and time per review |
 | Round 2 | full re-review | `--previous REVIEW.md`: agy first checks whether its earlier findings are fixed |
 
-Lower `--effort` also saves quota, but the default stays `high`; pass `--effort low` when your quota is short.
+By default no `--effort` is passed, so agy uses the effort you set in agy itself (`/model`); lower it there, or pass `--effort low`, when your quota is short.
 
 ## Installation
 
@@ -283,13 +283,13 @@ Optional environment variables:
 | Variable | Default | Purpose |
 |---|---|---|
 | `AGY_REVIEW_MODEL` | agy default | model passed to `agy --model` (see `agy models`) |
-| `AGY_REVIEW_EFFORT` | `high` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `AGY_REVIEW_EFFORT` | none (agy's own setting) | `low`, `medium`, `high`, `xhigh`, `max` |
 | `AGY_REVIEW_BUDGET` | 10 / 8 / 4 | tool calls agy may make: code scopes / `--context-file` and `--repo` / documents (`--budget`) |
 | `AGY_REVIEW_TIMEOUT` | `12m` | agy `--print-timeout`; keep it under 15m (the Bash tool limit) |
 | `AGY_REVIEW_OUT_DIR` | `$TMPDIR/agy-reviews` | where raw reviews are saved |
 | `AGY_REVIEW_INLINE_LIMIT` | 100 KiB | review material inlined in the prompt; the rest is read from files |
 | `AGY_REVIEW_PROMPT_LIMIT` | `120000` | cap on the whole prompt (one `-p` argument; Linux allows 128 KiB) |
-| `AGY_SETTINGS_FILE` | `~/.gemini/antigravity-cli/settings.json` | agy settings whose permissions are merged with the read-only list |
+| `AGY_SETTINGS_FILE` | `~/.gemini/antigravity-cli/settings.json` | agy settings whose permissions are merged with the read-only list, and whose top-level `model` sets the effort a model alias resolves to when no effort is given. Read with `jq` or `python3`; without either, the first one-line `"model": "…"` in the file is used, which may be a nested one |
 
 You can also ask for these in plain language, e.g. "ask agy to review with max effort".
 

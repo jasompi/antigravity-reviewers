@@ -67,4 +67,4 @@ Don't edit any of these settings for the user without explicit permission.
 | Cannot convert a document (exit 4) | Install a converter (`pandoc`, `poppler-utils` for `pdftotext`, or `pipx install 'markitdown[all]'`), or review a Markdown export instead. |
 | Unknown model (exit 2 with a model list) | Use an alias (`opus`, `sonnet`, `gemini`, `flash`, `gpt-oss`) or an exact id from `agy models`. |
 
-Environment overrides: `AGY_REVIEW_MODEL`, `AGY_REVIEW_EFFORT` (default `high`), `AGY_REVIEW_TIMEOUT` (default `12m`), `AGY_REVIEW_OUT_DIR` (default `$TMPDIR/agy-reviews`).
+Environment overrides: `AGY_REVIEW_MODEL`, `AGY_REVIEW_EFFORT` (default: none, so agy uses its own setting), `AGY_REVIEW_TIMEOUT` (default `12m`), `AGY_REVIEW_OUT_DIR` (default `$TMPDIR/agy-reviews`).

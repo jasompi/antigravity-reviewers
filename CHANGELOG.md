@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1
+
+- No `--effort` by default: agy uses the effort set in agy itself. `--effort` / `AGY_REVIEW_EFFORT` still override it.
+  Model aliases (`opus`, `gemini`, …) pick the variant at `--effort`, else `AGY_REVIEW_EFFORT`, else the effort level of
+  the model chosen in agy (settings.json `"model"`, a `(Level)` or `-level` ending), else `high`.
+- Fix: model ids ending in `-xhigh` or `-max` are recognised as effort variants. Before, `--model gemini-4-neon`
+  picked `gemini-4-neon-xhigh` instead of the variant at your effort, and `--effort xhigh|max` never chose one.
+
 ## 1.2.0
 
 - Fewer tokens and no lost reviews:

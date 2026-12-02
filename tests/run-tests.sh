@@ -29,6 +29,9 @@ done
 rm -f "$T/minbin/bash"; ln -s "$BASH" "$T/minbin/bash"
 
 export TMPDIR="$T/tmp" AGY_REVIEW_OUT_DIR="$T/out"
+# Never read the real agy settings (its model and effort would change the results).
+export AGY_SETTINGS_FILE="$T/no-agy-settings.json"
+unset AGY_REVIEW_EFFORT AGY_REVIEW_MODEL
 export MOCK_AGY_LOG="$T/args" MOCK_AGY_PROMPT="$T/prompt" MOCK_AGY_COUNT="$T/models-calls"
 
 printf '# Jane Doe\n\nEngineer.\n' > "$T/docs/resume.md"
@@ -107,15 +110,61 @@ run AGY_REVIEW_INLINE_LIMIT=10 -- resume --doc "$T/docs/resume.md" --ref "$T/doc
 expect_code "large inputs" 0
 expect "  are referenced by path, not inlined" has "$T/prompt" "Too large to inline"
 
+# --- effort ---
+run -- resume --doc "$T/docs/resume.md"
+expect "no --effort by default (agy's own setting)" "$BASH" -c "! grep -qx -- '--effort' '$T/args'"
+expect "  shown as agy default" grep -q 'effort=agy default' <<<"$ERR"
+run -- resume --doc "$T/docs/resume.md" --effort xhigh
+expect "--effort is passed when given" "$BASH" -c "grep -A1 -x -- '--effort' '$T/args' | grep -qx xhigh"
+run AGY_REVIEW_EFFORT=low -- resume --doc "$T/docs/resume.md"
+expect "AGY_REVIEW_EFFORT is passed" "$BASH" -c "grep -A1 -x -- '--effort' '$T/args' | grep -qx low"
+printf '{"model": "Claude Opus 5.5 (Medium)"}\n' > "$T/medium-settings.json"
+run AGY_SETTINGS_FILE="$T/medium-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect "an alias follows the effort chosen in agy" has "$T/args" "claude-opus-5-5-medium"
+expect "  still with no --effort" "$BASH" -c "! grep -qx -- '--effort' '$T/args'"
+run AGY_SETTINGS_FILE="$T/medium-settings.json" -- plan --doc "$T/docs/resume.md" --model opus --effort low
+expect "--effort beats the effort chosen in agy" has "$T/args" "claude-opus-5-5-low"
+run AGY_SETTINGS_FILE="$T/medium-settings.json" AGY_REVIEW_EFFORT=high -- plan --doc "$T/docs/resume.md" --model opus
+expect "AGY_REVIEW_EFFORT beats the effort chosen in agy" has "$T/args" "claude-opus-5-5-high"
+printf '{"permissions":{"allow":[]},"model":"gemini-4-neon-xhigh"}\n' > "$T/xhigh-settings.json"
+run AGY_SETTINGS_FILE="$T/xhigh-settings.json" -- plan --doc "$T/docs/resume.md" --model gemini-4-neon
+expect "agy's model as a hyphenated -xhigh id sets the level" has "$T/args" "gemini-4-neon-xhigh"
+printf '{"model": "auto"}\n' > "$T/auto-settings.json"
+run AGY_SETTINGS_FILE="$T/auto-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect "agy's model with no level falls back to high" has "$T/args" "claude-opus-5-5-high"
+printf '{"model": "Gemini 4 Pro Max"}\n' > "$T/bare-settings.json"
+run AGY_SETTINGS_FILE="$T/bare-settings.json" -- plan --doc "$T/docs/resume.md" --model gemini-4-argon
+expect "a bare trailing word in agy's model is not a level" has "$T/args" "gemini-4-argon-high"
+printf '{\n  "model":\n    "Claude Opus 5.5 (Medium)"\n}\n' > "$T/split-settings.json"
+run AGY_SETTINGS_FILE="$T/split-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect "agy's model split over two lines is read" has "$T/args" "claude-opus-5-5-medium"
+printf '{"mcp":{"x":{"model":"Claude Opus 5.5 (Low)"}},"model":"Claude Opus 5.5 (Medium)"}\n' > "$T/nested-settings.json"
+run AGY_SETTINGS_FILE="$T/nested-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect_code "a nested \"model\" key runs" 0
+expect "  and is ignored" has "$T/args" "claude-opus-5-5-medium"
+printf '{"mcp":{"x":{"model":"Claude Opus 5.5 (Low)"}}}\n' > "$T/nested-only-settings.json"
+run AGY_SETTINGS_FILE="$T/nested-only-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+expect_code "only a nested \"model\" key runs" 0
+expect "  and falls back to high" has "$T/args" "claude-opus-5-5-high"
+if [[ $(id -u) -ne 0 ]]; then
+  printf '{"model": "Claude Opus 5.5 (Low)"}\n' > "$T/locked-settings.json"; chmod 000 "$T/locked-settings.json"
+  run AGY_SETTINGS_FILE="$T/locked-settings.json" -- plan --doc "$T/docs/resume.md" --model opus
+  expect_code "unreadable agy settings still run" 0
+  expect "  quietly, at high" "$BASH" -c "grep -qF claude-opus-5-5-high '$T/args' && ! grep -qi 'permission denied' '$T/stderr'"
+  chmod 600 "$T/locked-settings.json"
+fi
+
 # --- model aliases ---
 rm -f "$T/out/.models-cache" "$T/models-calls"
 run -- plan --doc "$T/docs/resume.md" --model opus
 expect "opus resolves to claude-opus-5-5-high" has "$T/args" "claude-opus-5-5-high"
 expect "  REVIEWER_MODEL shows it" grep -q '^REVIEWER_MODEL: claude-opus-5-5-high$' <<<"$OUT"
 run -- plan --doc "$T/docs/resume.md" --model gpt-oss
-expect "gpt-oss at high falls back to -medium" has "$T/args" "gpt-oss-120b-medium"
-expect "  ...with a note" grep -q "no 'high' variant" <<<"$ERR"
+expect "gpt-oss falls back to its only level, -medium" has "$T/args" "gpt-oss-120b-medium"
 expect_code "  ...and the run succeeds" 0
+expect "  and no --effort is passed" "$BASH" -c "! grep -qx -- '--effort' '$T/args'"
+run -- plan --doc "$T/docs/resume.md" --model gpt-oss --effort high
+expect "gpt-oss at --effort high notes the fallback" grep -q "no 'high' variant" <<<"$ERR"
 expect "  --effort follows the model suffix" "$BASH" -c "grep -A1 -x -- '--effort' '$T/args' | grep -qx medium"
 run -- plan --doc "$T/docs/resume.md" --model claude-opus-5-5-low
 expect_code "an exact id with a different default effort still runs" 0
@@ -130,12 +179,35 @@ expect "a mixed-case base id resolves" has "$T/args" "claude-sonnet-5-5-high"
 run -- plan --doc "$T/docs/resume.md" --model Claude-Opus-5-5-Low
 expect_code "a mixed-case exact id runs" 0
 expect "  as the lowercase id" has "$T/args" "claude-opus-5-5-low"
+expect "  with no --effort" "$BASH" -c "! grep -qx -- '--effort' '$T/args'"
+run -- plan --doc "$T/docs/resume.md" --model claude-opus-5-5-low --effort high
+expect_code "an exact id with a conflicting --effort runs" 0
 expect "  --effort follows its suffix" "$BASH" -c "grep -A1 -x -- '--effort' '$T/args' | grep -qx low"
+run -- plan --doc "$T/docs/resume.md" --model gemini-4-neon
+expect "a base id with an -xhigh variant picks -high, not -xhigh" has "$T/args" "gemini-4-neon-high"
+run -- plan --doc "$T/docs/resume.md" --model gemini-4-neon --effort xhigh
+expect "--effort xhigh picks the -xhigh variant" has "$T/args" "gemini-4-neon-xhigh"
+run -- plan --doc "$T/docs/resume.md" --model gemini-4-neon --effort max
+expect "--effort max falls back to -xhigh" has "$T/args" "gemini-4-neon-xhigh"
+expect "  ...with a note" grep -q "no 'max' variant" <<<"$ERR"
+run -- plan --doc "$T/docs/resume.md" --model Gemini-4-Neon-XHigh --effort high
+expect_code "an exact -xhigh id with a conflicting --effort runs" 0
+expect "  as the lowercase id" has "$T/args" "gemini-4-neon-xhigh"
+expect "  --effort follows its suffix" "$BASH" -c "grep -A1 -x -- '--effort' '$T/args' | grep -qx xhigh"
+run -- plan --doc "$T/docs/resume.md" --model gemini-4-argon --effort max
+expect "--effort max picks an available -max variant" has "$T/args" "gemini-4-argon-max"
+run -- plan --doc "$T/docs/resume.md" --model Gemini-4-Argon-Max --effort high
+expect_code "an exact -max id with a conflicting --effort runs" 0
+expect "  as the lowercase id" has "$T/args" "gemini-4-argon-max"
+expect "  --effort follows its suffix" "$BASH" -c "grep -A1 -x -- '--effort' '$T/args' | grep -qx max"
 expect "agy models was called once (cached)" "$BASH" -c "[[ \$(wc -l < '$T/models-calls') -eq 1 ]]"
 
 rm -f "$T/models-calls"
 run -- plan --doc "$T/docs/resume.md" --model claude-opus-5-5-low
 expect "an exact id passes through" has "$T/args" "claude-opus-5-5-low"
+expect "  without calling agy models" "$BASH" -c "[[ ! -e '$T/models-calls' ]]"
+run -- plan --doc "$T/docs/resume.md" --model gemini-4-argon-max
+expect "an exact -max id passes through" has "$T/args" "gemini-4-argon-max"
 expect "  without calling agy models" "$BASH" -c "[[ ! -e '$T/models-calls' ]]"
 
 touch -t 202001010000 "$T/out/.models-cache"  # stale; POSIX touch, also BSD/macOS
@@ -316,6 +388,10 @@ if [[ -n "$PY3" ]]; then
   expect_code "python3 parses agy's JSON when jq is missing" 0
   expect "  USAGE from python3" has <(echo "$OUT") "USAGE: input=1200 cached=5000 output=300 thinking=40 turns=3 time=7s"
   expect "  --settings from python3" has "$T/args" "command(git blame)"
+  rm -f "$T/args"
+  ( cd "$T/nogit" && env PATH="$T/py-bin" AGY_SETTINGS_FILE="$T/nested-settings.json" "$T/py-bin/bash" "$SCRIPT" plan --doc "$T/docs/resume.md" --model opus ) >/dev/null 2>"$T/stderr"; CODE=$?; ERR="$(cat "$T/stderr")"
+  expect_code "python3 settings run" 0
+  expect "  python3 reads the top-level model, not a nested one" has "$T/args" "claude-opus-5-5-medium"
 else
   ok "python3 fallback skipped (no python3)"
 fi
@@ -324,6 +400,10 @@ expect_code "text mode without jq or python3" 0
 expect "  warns once" has <(echo "$ERR") "neither jq nor python3"
 expect "  still prints the review" has <(echo "$OUT") "Mock review."
 expect "  no --output-format" "$BASH" -c "! grep -qx -- '--output-format' '$T/args'"
+rm -f "$T/args"
+( cd "$T/nogit" && env PATH="$T/none-bin" AGY_SETTINGS_FILE="$T/medium-settings.json" "$T/none-bin/bash" "$SCRIPT" plan --doc "$T/docs/resume.md" --model opus ) >/dev/null 2>"$T/stderr"; CODE=$?; ERR="$(cat "$T/stderr")"
+expect_code "text-mode settings run" 0
+expect "  agy's model level is read as text" has "$T/args" "claude-opus-5-5-medium"
 
 run MOCK_AGY_DENY=partial -- resume --doc "$T/docs/resume.md"
 expect_code "a review with a denied tool still succeeds" 0

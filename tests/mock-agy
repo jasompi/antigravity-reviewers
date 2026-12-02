@@ -12,7 +12,10 @@ if [[ "${1:-}" == models ]]; then
     gemini-3.1-pro-high "Gemini 3.1 Pro (High)" gemini-3.1-pro-low "Gemini 3.1 Pro (Low)" \
     claude-opus-5-5-low "Claude Opus 5.5 (Low)" claude-opus-5-5-medium "Claude Opus 5.5 (Medium)" \
     claude-opus-5-5-high "Claude Opus 5.5 (High)" claude-sonnet-5-5-high "Claude Sonnet 5.5 (High)" \
-    gpt-oss-120b-medium "GPT-OSS 120B (Medium)"
+    gpt-oss-120b-medium "GPT-OSS 120B (Medium)" \
+    gemini-4-neon-high "Gemini 4 Neon (High)" gemini-4-neon-xhigh "Gemini 4 Neon (XHigh)" \
+    gemini-4-neon-medium "Gemini 4 Neon (Medium)" gemini-4-neon-low "Gemini 4 Neon (Low)" \
+    gemini-4-argon-high "Gemini 4 Argon (High)" gemini-4-argon-max "Gemini 4 Argon (Max)"
   [[ -n "${MOCK_AGY_COUNT:-}" ]] && echo x >> "$MOCK_AGY_COUNT"
   exit 0
 fi
@@ -26,7 +29,7 @@ for i in "${!args[@]}"; do
   [[ "${args[$i]}" == --model ]] && m="${args[$((i + 1))]}"
   [[ "${args[$i]}" == --effort ]] && e="${args[$((i + 1))]}"
 done
-if [[ "${m:-}" =~ -(low|medium|high)$ && -n "${e:-}" && "${BASH_REMATCH[1]}" != "$e" ]]; then
+if [[ "${m:-}" =~ -(low|medium|high|xhigh|max)$ && -n "${e:-}" && "${BASH_REMATCH[1]}" != "$e" ]]; then
   echo "error: invalid model selection (--model \"$m\" --effort \"$e\"): --model $m conflicts with --effort=$e" >&2
   exit 1
 fi
