@@ -289,7 +289,7 @@ Optional environment variables:
 | `AGY_REVIEW_OUT_DIR` | `$TMPDIR/agy-reviews` | where raw reviews are saved |
 | `AGY_REVIEW_INLINE_LIMIT` | 100 KiB | review material inlined in the prompt; the rest is read from files |
 | `AGY_REVIEW_PROMPT_LIMIT` | `120000` | cap on the whole prompt (one `-p` argument; Linux allows 128 KiB) |
-| `AGY_SETTINGS_FILE` | `~/.gemini/antigravity-cli/settings.json` | agy settings whose permissions are merged with the read-only list, and whose `model` sets the effort a model alias resolves to when no effort is given |
+| `AGY_SETTINGS_FILE` | `~/.gemini/antigravity-cli/settings.json` | agy settings whose permissions are merged with the read-only list, and whose top-level `model` sets the effort a model alias resolves to when no effort is given. Read with `jq` or `python3`; without either, the first one-line `"model": "…"` in the file is used, which may be a nested one |
 
 You can also ask for these in plain language, e.g. "ask agy to review with max effort".
 
